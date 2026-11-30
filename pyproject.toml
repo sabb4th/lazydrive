@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lazydrive"
+version = "0.1.0"
+description = "CLI e TUI leve para Google Drive + Strata via rclone"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+lazydrive = "lazydrive.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["lazydrive*"]
