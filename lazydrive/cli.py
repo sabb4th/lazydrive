@@ -14,11 +14,11 @@ from . import rclone as rclone_mod
 from . import strata, systemd
 from .config import (
     VALID_BACKUP_MODES,
-    VALID_SCHEDULES,
     config_file,
     load_config,
     load_state,
     save_config,
+    validate_bwlimit_spec,
 )
 
 
@@ -101,9 +101,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
     mounted = rclone_mod.is_mounted(mp)
     bookmarked = strata.has_bookmark(mp)
     cache_bytes = rclone_mod.vfs_cache_size_bytes()
-    sys_status = systemd.get_systemd_status()
+    sys_status = systemd.get_systemd_status(cfg)
     timer = sys_status["timer"]
     automount = sys_status["automount"]
+    folder_timers = sys_status.get("folder_timers", {})
     quota = rclone_mod.get_quota(cfg.remote_name, skip_auth_check=True) if (args.quota and authed) else None
 
     payload = {
@@ -124,6 +125,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "schedule": cfg.schedule,
         "timer": timer,
         "automount": automount,
+        "folder_timers": folder_timers,
         "quota": quota,
         "config_file": str(config_file()),
     }
@@ -214,16 +216,36 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     return 0 if all_required_ok else 1
 
 
+def _print_backup_config(cfg: object) -> None:
+    print("Configuração de backup:")
+    print(f"  backup_mode             : {cfg.backup_mode}")
+    print(f"  backup_root             : {cfg.backup_root}")
+    print(f"  schedule                : {cfg.schedule}")
+    print(f"  bwlimit                 : {cfg.bwlimit or 'off'}")
+    print(f"  bwlimit_file            : {cfg.bwlimit_file or '-'}")
+    print(f"  mount_bwlimit           : {cfg.mount_bwlimit or 'off'}")
+    print(f"  retention_days          : {cfg.retention_days}")
+    print(f"  retention_max_snapshots : {cfg.retention_max_snapshots}")
+    print(f"  auto_prune              : {'on' if cfg.auto_prune else 'off'}")
+    print(f"  local_history_limit     : {cfg.local_history_limit}")
+
+
 def _handle_backup(argv: list[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(
             "Uso:\n"
-            "  lazydrive backup <pasta> [--name NOME] [--mode copy|sync] [--dry-run] [--notify]\n"
+            "  lazydrive backup <pasta> [--name NOME] [--mode copy|sync] [--bwlimit SPEC] [--dry-run] [--notify]\n"
             "  lazydrive backup add <pasta> [--name NOME] [--mode copy|sync]\n"
             "  lazydrive backup remove <pasta|nome>\n"
             "  lazydrive backup list\n"
-            "  lazydrive backup run [--dry-run] [--notify]\n"
-            "  lazydrive backup schedule <daily|hourly|weekly|off>"
+            "  lazydrive backup run [--folder NOME|PASTA] [--bwlimit SPEC] [--dry-run] [--notify]\n"
+            "  lazydrive backup enable <pasta|nome>\n"
+            "  lazydrive backup disable <pasta|nome>\n"
+            "  lazydrive backup schedule <spec|show> [--folder NOME|PASTA]\n"
+            "  lazydrive backup exclude <list|add|remove> [PADRÃO] [--folder NOME|PASTA]\n"
+            "  lazydrive backup prune [--days N] [--keep N] [--dry-run]\n"
+            "  lazydrive backup config [show] [--bwlimit SPEC] [--bwlimit-file CAMINHO] [--mount-bwlimit SPEC]\n"
+            "                                 [--retention-days N] [--retention-max N] [--auto-prune on|off] [--history-limit N]"
         )
         return 0
 
@@ -258,51 +280,259 @@ def _handle_backup(argv: list[str]) -> int:
         if not cfg.backups:
             print("Nenhuma pasta cadastrada. Use: lazydrive backup add <pasta>")
             return 0
-        state = load_state()
+        state = load_state(history_limit=cfg.local_history_limit)
         for entry in cfg.backups:
             info = state.entries.get(str(entry.expanded_source()), {})
             last_run = info.get("last_run", "nunca")
             status = "OK" if info.get("ok") is True else ("ERRO" if info.get("ok") is False else "-")
             eff_mode = entry.mode or cfg.backup_mode
-            print(f"- {entry.name} [{eff_mode}] -> {entry.source} (último: {last_run}, {status})")
+            extras = []
+            if not entry.enabled:
+                extras.append("desativada")
+            if entry.schedule:
+                extras.append(f"agenda: {entry.schedule}")
+            if entry.excludes:
+                extras.append(f"exclusões: {len(entry.excludes)}")
+            suffix = f" [{' | '.join(extras)}]" if extras else ""
+            print(f"- {entry.name} [{eff_mode}] -> {entry.source} (último: {last_run}, {status}){suffix}")
+        return 0
+
+    if sub in ("enable", "disable"):
+        p = argparse.ArgumentParser(prog=f"lazydrive backup {sub}")
+        p.add_argument("target", help="Caminho ou nome da pasta cadastrada")
+        ns = p.parse_args(rest)
+        enabled = sub == "enable"
+        try:
+            entry, _ = backup_mod.set_folder_enabled(cfg, ns.target, enabled=enabled)
+        except ValueError as exc:
+            print(f"Erro: {exc}", file=sys.stderr)
+            return 1
+        if entry.schedule and entry.schedule != "off":
+            systemd.sync_all_schedules(cfg, resolve_lazydrive_bin())
+        state_word = "ativada" if enabled else "desativada"
+        print(f"Pasta '{entry.name}' {state_word}.")
         return 0
 
     if sub == "run":
         p = argparse.ArgumentParser(prog="lazydrive backup run")
+        p.add_argument("--folder", default=None, help="Executa apenas esta pasta (nome ou caminho)")
+        p.add_argument("--bwlimit", default=None, help="Limite de banda pontual (ex.: 5M)")
         p.add_argument("--dry-run", action="store_true", help="Simula sem enviar arquivos")
         p.add_argument("--notify", action="store_true", help="Envia notificação desktop")
         ns = p.parse_args(rest)
+        if ns.bwlimit is not None:
+            try:
+                validate_bwlimit_spec(ns.bwlimit)
+            except ValueError as exc:
+                print(f"Erro: {exc}", file=sys.stderr)
+                return 1
         results = backup_mod.run_all_backups(
             cfg,
             dry_run=ns.dry_run,
             on_line=lambda line: print(line, flush=True),
             notify=ns.notify,
+            folder=ns.folder,
+            bwlimit_override=ns.bwlimit,
         )
         if not results:
-            return 0 if not cfg.backups else 1
+            if ns.folder:
+                return 1
+            if not cfg.backups or all(not e.enabled for e in cfg.backups):
+                return 0
+            return 1
         ok_n = sum(1 for r in results if r.ok)
         print(f"Resumo geral: {ok_n}/{len(results)} pastas OK")
         return 0 if ok_n == len(results) else 1
 
     if sub == "schedule":
         p = argparse.ArgumentParser(prog="lazydrive backup schedule")
-        p.add_argument("interval", choices=VALID_SCHEDULES, help="Frequência do timer systemd")
+        p.add_argument(
+            "spec",
+            nargs="?",
+            default="show",
+            help="show | off | hourly | daily | weekly | every:<N><m|h|d> | '<Dias> <HH:MM>' | inherit",
+        )
+        p.add_argument("--folder", default=None, help="Aplica apenas a esta pasta (nome ou caminho)")
         ns = p.parse_args(rest)
-        ok, msg = systemd.set_backup_schedule(ns.interval, resolve_lazydrive_bin())
-        if ok:
-            cfg.schedule = ns.interval
-            save_config(cfg)
+        if ns.spec == "show":
+            sys_status = systemd.get_systemd_status(cfg)
+            if ns.folder:
+                entry = backup_mod._find_backup_entry(cfg, ns.folder)
+                if entry is None:
+                    print(f"Erro: Pasta não encontrada: {ns.folder}", file=sys.stderr)
+                    return 1
+                ft = sys_status.get("folder_timers", {}).get(entry.name, {})
+                eff = entry.schedule or f"inherit ({cfg.schedule})"
+                print(f"{entry.name}: {eff} (timer {'ativo' if ft.get('active') else 'inativo'})")
+                return 0
+            timer = sys_status.get("timer", {})
+            print(
+                f"Agendamento global: {cfg.schedule} "
+                f"(timer {'ativo' if timer.get('active') else 'inativo'}, próximo: {timer.get('next_run', '-')})"
+            )
+            if cfg.backups:
+                print("Por pasta:")
+                ft_map = sys_status.get("folder_timers", {})
+                for entry in cfg.backups:
+                    sched_lbl = entry.schedule or f"inherit ({cfg.schedule})"
+                    ft = ft_map.get(entry.name, {})
+                    t_lbl = "ativo" if ft.get("active") else "inativo"
+                    disabled_lbl = " [desativada]" if not entry.enabled else ""
+                    print(f"  - {entry.name}: {sched_lbl} ({t_lbl}){disabled_lbl}")
+            return 0
+
+        try:
+            ok, msg = backup_mod.set_folder_schedule(
+                cfg,
+                ns.folder,
+                ns.spec,
+                bin_path=resolve_lazydrive_bin(),
+            )
+        except ValueError as exc:
+            print(f"Erro: {exc}", file=sys.stderr)
+            return 1
         print(msg, file=sys.stdout if ok else sys.stderr)
         return 0 if ok else 1
+
+    if sub == "exclude":
+        p = argparse.ArgumentParser(prog="lazydrive backup exclude")
+        ex_sub = p.add_subparsers(dest="action")
+
+        p_list = ex_sub.add_parser("list", aliases=["ls"], help="Lista exclusões")
+        p_list.add_argument("--folder", default=None, help="Pasta específica")
+
+        p_add = ex_sub.add_parser("add", help="Adiciona padrão de exclusão")
+        p_add.add_argument("pattern", help="Padrão rclone (ex.: *.log, dist/**)")
+        p_add.add_argument("--folder", default=None, help="Pasta específica")
+
+        p_rm = ex_sub.add_parser("remove", aliases=["rm"], help="Remove padrão de exclusão")
+        p_rm.add_argument("pattern", help="Padrão rclone a remover")
+        p_rm.add_argument("--folder", default=None, help="Pasta específica")
+
+        ns = p.parse_args(rest)
+        if not ns.action:
+            p.print_help()
+            return 1
+        if ns.action in ("list", "ls"):
+            if ns.folder:
+                entry = backup_mod._find_backup_entry(cfg, ns.folder)
+                if entry is None:
+                    print(f"Erro: Pasta não encontrada: {ns.folder}", file=sys.stderr)
+                    return 1
+                print(f"Exclusões de '{entry.name}':")
+                for pat in entry.excludes:
+                    print(f"  - {pat}")
+                if not entry.excludes:
+                    print("  (nenhuma exclusão específica; usando apenas globais)")
+            else:
+                print("Exclusões globais:")
+                for pat in cfg.excludes:
+                    print(f"  - {pat}")
+                if not cfg.excludes:
+                    print("  (nenhuma)")
+            return 0
+        if ns.action == "add":
+            try:
+                _, msg = backup_mod.add_exclude(cfg, ns.pattern, folder=ns.folder)
+            except ValueError as exc:
+                print(f"Erro: {exc}", file=sys.stderr)
+                return 1
+            print(msg)
+            return 0
+        if ns.action in ("remove", "rm"):
+            try:
+                removed, msg = backup_mod.remove_exclude(cfg, ns.pattern, folder=ns.folder)
+            except ValueError as exc:
+                print(f"Erro: {exc}", file=sys.stderr)
+                return 1
+            print(msg, file=sys.stdout if removed else sys.stderr)
+            return 0 if removed else 1
+
+    if sub == "prune":
+        p = argparse.ArgumentParser(prog="lazydrive backup prune")
+        p.add_argument("--days", type=int, default=None, help="Remove snapshots mais antigos que N dias")
+        p.add_argument("--keep", type=int, default=None, help="Mantém no máximo N snapshots recentes")
+        p.add_argument("--dry-run", action="store_true", help="Simula sem apagar snapshots")
+        ns = p.parse_args(rest)
+        try:
+            res = backup_mod.prune_backups(
+                cfg,
+                days=ns.days,
+                keep=ns.keep,
+                dry_run=ns.dry_run,
+            )
+        except ValueError as exc:
+            print(f"Erro: {exc}", file=sys.stderr)
+            return 1
+        print(res["summary"], file=sys.stdout if res["ok"] else sys.stderr)
+        for stamp in res.get("purged_snapshots", []):
+            print(f"  - {stamp}")
+        return 0 if res["ok"] else 1
+
+    if sub == "config":
+        p = argparse.ArgumentParser(prog="lazydrive backup config")
+        p.add_argument("action", nargs="?", default="show", choices=("show",))
+        p.add_argument("--bwlimit", default=None, help="Limite de banda de backup (ex.: 5M, off, timetable)")
+        p.add_argument("--bwlimit-file", default=None, help="Caminho para arquivo de timetable --bwlimit-file")
+        p.add_argument("--mount-bwlimit", default=None, help="Limite de banda do mount FUSE")
+        p.add_argument("--retention-days", type=int, default=None, help="Dias de retenção em _historico (0=off)")
+        p.add_argument("--retention-max", type=int, default=None, help="Máximo de snapshots em _historico (0=ilimitado)")
+        p.add_argument("--auto-prune", choices=("on", "off"), default=None, help="Limpeza automática após backup")
+        p.add_argument("--history-limit", type=int, default=None, help="Limite de entradas no histórico local")
+        ns = p.parse_args(rest)
+
+        has_changes = any(
+            v is not None
+            for v in (
+                ns.bwlimit,
+                ns.bwlimit_file,
+                ns.mount_bwlimit,
+                ns.retention_days,
+                ns.retention_max,
+                ns.auto_prune,
+                ns.history_limit,
+            )
+        )
+        if not has_changes:
+            _print_backup_config(cfg)
+            return 0
+
+        auto_prune_bool = (
+            None if ns.auto_prune is None else (ns.auto_prune == "on")
+        )
+        try:
+            updated = backup_mod.update_backup_config(
+                cfg,
+                bwlimit=ns.bwlimit,
+                bwlimit_file=ns.bwlimit_file,
+                mount_bwlimit=ns.mount_bwlimit,
+                retention_days=ns.retention_days,
+                retention_max_snapshots=ns.retention_max,
+                auto_prune=auto_prune_bool,
+                local_history_limit=ns.history_limit,
+            )
+        except ValueError as exc:
+            print(f"Erro: {exc}", file=sys.stderr)
+            return 1
+        _print_backup_config(updated)
+        return 0
 
     # Caso padrão: lazydrive backup <pasta> [opções]
     p = argparse.ArgumentParser(prog="lazydrive backup <pasta>")
     p.add_argument("path", help="Pasta local para backup imediato")
     p.add_argument("--name", default=None, help="Nome da pasta no Drive")
     p.add_argument("--mode", choices=VALID_BACKUP_MODES, default=None, help="Modo copy ou sync")
+    p.add_argument("--bwlimit", default=None, help="Limite de banda pontual (ex.: 5M)")
     p.add_argument("--dry-run", action="store_true", help="Simula sem enviar arquivos")
     p.add_argument("--notify", action="store_true", help="Envia notificação desktop")
     ns = p.parse_args(argv)
+
+    if ns.bwlimit is not None:
+        try:
+            validate_bwlimit_spec(ns.bwlimit)
+        except ValueError as exc:
+            print(f"Erro: {exc}", file=sys.stderr)
+            return 1
 
     res = backup_mod.run_single_backup(
         cfg,
@@ -312,6 +542,7 @@ def _handle_backup(argv: list[str]) -> int:
         dry_run=ns.dry_run,
         on_line=lambda line: print(line, flush=True),
         notify=ns.notify,
+        bwlimit_override=ns.bwlimit,
     )
     print(f"Resumo: {res.summary} ({res.duration_s}s)")
     return 0 if res.ok else 1

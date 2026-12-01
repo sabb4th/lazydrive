@@ -21,6 +21,11 @@ from lazydrive.config import (  # noqa: E402
     load_state,
     save_config,
     save_state,
+    validate_bwlimit_spec,
+    validate_local_history_limit,
+    validate_retention_days,
+    validate_retention_max_snapshots,
+    validate_schedule_spec,
 )
 
 
@@ -108,6 +113,89 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(clamped.transfers, 32)
         self.assertEqual(clamped.checkers, 1)
         self.assertEqual(clamped.drive_pacer_burst, 10)
+
+    def test_r3_config_fields_roundtrip_and_history_limit_over_20(self) -> None:
+        cfg = AppConfig(
+            schedule="Mon,Wed,Fri 14:00",
+            bwlimit="08:00,2M 22:00,off",
+            bwlimit_file="~/.config/lazydrive/bw.txt",
+            mount_bwlimit="5M",
+            retention_days=45,
+            retention_max_snapshots=15,
+            auto_prune=True,
+            local_history_limit=50,
+            mouse_events=False,
+            expand_focused_panel=False,
+            backups=[
+                BackupEntry(
+                    source="/tmp/Docs",
+                    name="Docs",
+                    mode="sync",
+                    enabled=True,
+                    schedule="every:30m",
+                    excludes=["*.log", 'cache "tmp"/**'],
+                )
+            ],
+        )
+        save_config(cfg)
+        loaded = load_config()
+        self.assertEqual(loaded.schedule, "Mon,Wed,Fri 14:00")
+        self.assertEqual(loaded.bwlimit, "08:00,2M 22:00,off")
+        self.assertEqual(loaded.bwlimit_file, "~/.config/lazydrive/bw.txt")
+        self.assertEqual(loaded.mount_bwlimit, "5M")
+        self.assertEqual(loaded.retention_days, 45)
+        self.assertEqual(loaded.retention_max_snapshots, 15)
+        self.assertTrue(loaded.auto_prune)
+        self.assertEqual(loaded.local_history_limit, 50)
+        self.assertFalse(loaded.mouse_events)
+        self.assertFalse(loaded.expand_focused_panel)
+        self.assertEqual(loaded.backups[0].schedule, "every:30m")
+        self.assertEqual(loaded.backups[0].excludes, ["*.log", 'cache "tmp"/**'])
+
+        # Histórico com >20 itens respeita local_history_limit=50
+        st = AppState(history=[{"i": i} for i in range(75)])
+        save_state(st, history_limit=loaded.local_history_limit)
+        loaded_st = load_state()
+        self.assertEqual(len(loaded_st.history), 50)
+        self.assertEqual(loaded_st.history[49]["i"], 49)
+
+    def test_schedule_bwlimit_and_retention_validators(self) -> None:
+        self.assertEqual(validate_schedule_spec("off"), "off")
+        self.assertEqual(validate_schedule_spec("DAILY"), "daily")
+        self.assertEqual(validate_schedule_spec("every: 30 m"), "every:30m")
+        self.assertEqual(validate_schedule_spec("every:4h"), "every:4h")
+        self.assertEqual(validate_schedule_spec("every:2d"), "every:2d")
+        self.assertEqual(validate_schedule_spec("mon,wed,fri 14:00"), "Mon,Wed,Fri 14:00")
+        self.assertEqual(validate_schedule_spec("Mon..Fri 9:30"), "Mon..Fri 09:30")
+        self.assertEqual(validate_schedule_spec("daily 22:00"), "daily 22:00")
+        self.assertEqual(validate_schedule_spec("7:05"), "07:05")
+        self.assertEqual(validate_schedule_spec("inherit", allow_inherit=True), "")
+        self.assertEqual(validate_schedule_spec("", allow_inherit=True), "")
+
+        for bad in ("", "inherit", "every:0m", "every:2w", "25:00", "Mon 23:60", "Xyz 10:00", "Mon.. 10:00"):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
+                validate_schedule_spec(bad, allow_inherit=False)
+
+        self.assertEqual(validate_bwlimit_spec(""), "")
+        self.assertEqual(validate_bwlimit_spec("OFF"), "off")
+        self.assertEqual(validate_bwlimit_spec("5M"), "5M")
+        self.assertEqual(validate_bwlimit_spec("500k"), "500k")
+        self.assertEqual(validate_bwlimit_spec("mon-08:00,2M 22:00,off"), "Mon-08:00,2M 22:00,off")
+        for bad_bw in ("0M", "-5M", "5Z", "25:00,2M", "08:00,0M", "Xyz-08:00,2M"):
+            with self.assertRaises(ValueError, msg=f"Should reject bwlimit {bad_bw!r}"):
+                validate_bwlimit_spec(bad_bw)
+
+        self.assertEqual(validate_retention_days(0), 0)
+        self.assertEqual(validate_retention_max_snapshots("10"), 10)
+        self.assertEqual(validate_local_history_limit(100), 100)
+        with self.assertRaises(ValueError):
+            validate_retention_days(-1)
+        with self.assertRaises(ValueError):
+            validate_retention_max_snapshots(-1)
+        with self.assertRaises(ValueError):
+            validate_local_history_limit(0)
+        with self.assertRaises(ValueError):
+            validate_retention_days(True)
 
 
 if __name__ == "__main__":

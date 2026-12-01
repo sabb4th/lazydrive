@@ -6,8 +6,10 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from threading import Thread
 
 from .config import atomic_write_text
+from .os_runner import DEFAULT_RUNNER, CommandRunner
 
 
 def bookmarks_file() -> Path:
@@ -73,7 +75,7 @@ def remove_bookmark(path: Path) -> bool:
     return True
 
 
-def open_in_strata(path: Path) -> tuple[bool, str]:
+def open_in_strata(path: Path, runner: CommandRunner | None = None) -> tuple[bool, str]:
     """Abre o ponto de montagem no Strata (ou xdg-open como fallback)."""
     resolved = Path(path).expanduser().resolve()
     if not resolved.exists():
@@ -83,14 +85,22 @@ def open_in_strata(path: Path) -> tuple[bool, str]:
     if not binary:
         return False, "Nem 'strata' nem 'xdg-open' foram encontrados no PATH."
 
+    active_runner = runner or DEFAULT_RUNNER
     try:
-        subprocess.Popen(
-            [binary, str(resolved)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        return True, f"Aberto em {Path(binary).name}: {resolved}"
+        if hasattr(active_runner, "popen"):
+            process = active_runner.popen(
+                [binary, str(resolved)],
+                label="strata.open",
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            Thread(target=process.wait, daemon=True).start()
+            return True, f"Aberto em {Path(binary).name}: {resolved}"
+        rc = active_runner.run_interactive([binary, str(resolved)], label="strata.open")
+        if rc == 0:
+            return True, f"Aberto em {Path(binary).name}: {resolved}"
+        return False, f"Falha ao abrir {Path(binary).name}: código {rc}"
     except OSError as exc:
         return False, f"Falha ao abrir {Path(binary).name}: {exc}"

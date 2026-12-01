@@ -46,6 +46,8 @@ elif cmd == "mount":
 elif cmd in ("copy", "sync"):
     print("Transferred: 2 / 2, 100%, 1.2 MiB/s, ETA 0s")
     sys.exit(0)
+elif cmd in ("delete", "rmdirs", "purge"):
+    sys.exit(0)
 """
 
 FAKE_FUSERMOUNT3 = """#!/usr/bin/env python3
@@ -209,6 +211,85 @@ class CliEndToEndTests(unittest.TestCase):
         res = self._run_cli("status", custom_env=env_no_rclone)
         self.assertEqual(res.returncode, 0)
         self.assertIn("sudo pacman -S rclone", res.stdout)
+
+    def test_r3_cli_subcommands_end_to_end(self) -> None:
+        other = self.home / "Fotos"
+        other.mkdir()
+        (other / "pic.jpg").write_text("img", encoding="utf-8")
+
+        self.assertEqual(self._run_cli("backup", "add", str(self.docs), "--name", "Docs").returncode, 0)
+        self.assertEqual(self._run_cli("backup", "add", str(other), "--name", "Fotos").returncode, 0)
+
+        # Config CLI
+        r_cfg = self._run_cli(
+            "backup",
+            "config",
+            "--bwlimit",
+            "5M",
+            "--mount-bwlimit",
+            "2M",
+            "--retention-days",
+            "14",
+            "--retention-max",
+            "5",
+            "--auto-prune",
+            "on",
+            "--history-limit",
+            "50",
+        )
+        self.assertEqual(r_cfg.returncode, 0, r_cfg.stderr)
+        self.assertIn("bwlimit                 : 5M", r_cfg.stdout)
+
+        r_cfg_show = self._run_cli("backup", "config", "show")
+        self.assertEqual(r_cfg_show.returncode, 0)
+        self.assertIn("auto_prune              : on", r_cfg_show.stdout)
+
+        # Exclude CLI (global + per-folder)
+        self.assertEqual(self._run_cli("backup", "exclude", "add", "*.iso").returncode, 0)
+        self.assertEqual(
+            self._run_cli("backup", "exclude", "add", "*.raw", "--folder", "Fotos").returncode, 0
+        )
+        r_ex_ls = self._run_cli("backup", "exclude", "list", "--folder", "Fotos")
+        self.assertEqual(r_ex_ls.returncode, 0)
+        self.assertIn("*.raw", r_ex_ls.stdout)
+
+        # Disable / enable
+        self.assertEqual(self._run_cli("backup", "disable", "Docs").returncode, 0)
+        r_ls = self._run_cli("backup", "list")
+        self.assertIn("desativada", r_ls.stdout)
+
+        # Run filtered folder + bwlimit override
+        r_run_fotos = self._run_cli(
+            "backup", "run", "--folder", "Fotos", "--bwlimit", "1M", "--dry-run"
+        )
+        self.assertEqual(r_run_fotos.returncode, 0, r_run_fotos.stderr)
+
+        calls = [json.loads(line) for line in self.rclone_log.read_text(encoding="utf-8").splitlines()]
+        copy_calls = [c for c in calls if c and c[0] == "copy"]
+        self.assertTrue(copy_calls)
+        last_flags = copy_calls[-1]
+        self.assertIn("--bwlimit", last_flags)
+        idx_bw = last_flags.index("--bwlimit")
+        self.assertEqual(last_flags[idx_bw + 1], "1M")
+        self.assertIn("*.iso", last_flags)
+        self.assertIn("*.raw", last_flags)
+
+        # Running disabled folder fails cleanly
+        r_run_dis = self._run_cli("backup", "run", "--folder", "Docs")
+        self.assertEqual(r_run_dis.returncode, 1)
+
+        # Re-enable and remove exclude
+        self.assertEqual(self._run_cli("backup", "enable", "Docs").returncode, 0)
+        self.assertEqual(
+            self._run_cli("backup", "exclude", "remove", "*.raw", "--folder", "Fotos").returncode, 0
+        )
+        self.assertEqual(
+            self._run_cli("backup", "exclude", "remove", "*.raw", "--folder", "Fotos").returncode, 1
+        )
+
+        # Prune CLI
+        r_prune = self._run_cli("backup", "prune", "--days", "14", "--keep", "5", "--dry-run")
+        self.assertEqual(r_prune.returncode, 0, r_prune.stderr)
 
 
 if __name__ == "__main__":

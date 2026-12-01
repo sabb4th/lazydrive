@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import tomllib
 from dataclasses import asdict, dataclass, field
@@ -29,6 +30,199 @@ DEFAULT_EXCLUDES = [
 
 VALID_BACKUP_MODES = ("copy", "sync")
 VALID_SCHEDULES = ("off", "hourly", "daily", "weekly")
+
+WEEKDAY_MAP = {
+    "mon": "Mon",
+    "monday": "Mon",
+    "tue": "Tue",
+    "tuesday": "Tue",
+    "wed": "Wed",
+    "wednesday": "Wed",
+    "thu": "Thu",
+    "thursday": "Thu",
+    "fri": "Fri",
+    "friday": "Fri",
+    "sat": "Sat",
+    "saturday": "Sat",
+    "sun": "Sun",
+    "sunday": "Sun",
+}
+
+RETENTION_DAYS_MIN = 0
+RETENTION_DAYS_MAX = 36500
+RETENTION_MAX_SNAPSHOTS_MIN = 0
+RETENTION_MAX_SNAPSHOTS_MAX = 10000
+LOCAL_HISTORY_LIMIT_MIN = 1
+LOCAL_HISTORY_LIMIT_MAX = 10000
+
+_INTERVAL_RE = re.compile(r"every:\s*(\d+)\s*([mhd])")
+_TIME_ONLY_RE = re.compile(r"(\d{1,2}):(\d{2})")
+_DAYS_TIME_RE = re.compile(r"(.+?)\s+(\d{1,2}):(\d{2})")
+_BW_RATE_RE = re.compile(r"(?i)(\d+(?:\.\d+)?)([bkmgt])?")
+_BW_TIMETABLE_TOK_RE = re.compile(r"(?i)(?:([a-z]{3})-)?(\d{1,2}):(\d{2}),(.+)")
+
+
+def validate_schedule_spec(spec: str, allow_inherit: bool = False) -> str:
+    if not isinstance(spec, str):
+        raise ValueError("Agendamento inválido: esperado texto.")
+    raw = spec.strip()
+    if not raw:
+        if allow_inherit:
+            return ""
+        raise ValueError(
+            "Agendamento vazio. Use off, hourly, daily, weekly, every:<N><m|h|d> ou <Dias> <HH:MM>."
+        )
+    low = raw.lower()
+    if low == "inherit":
+        if allow_inherit:
+            return ""
+        raise ValueError("'inherit' é permitido apenas na configuração por pasta.")
+    if low in VALID_SCHEDULES:
+        return low
+
+    m_int = _INTERVAL_RE.fullmatch(low)
+    if m_int:
+        n = int(m_int.group(1))
+        unit = m_int.group(2)
+        if n < 1:
+            raise ValueError("Intervalo 'every:' deve ser >= 1.")
+        return f"every:{n}{unit}"
+
+    m_time = _TIME_ONLY_RE.fullmatch(raw)
+    if m_time:
+        hh = int(m_time.group(1))
+        mm = int(m_time.group(2))
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            raise ValueError(f"Horário inválido no agendamento: '{raw}'.")
+        return f"{hh:02d}:{mm:02d}"
+
+    m_days = _DAYS_TIME_RE.fullmatch(raw)
+    if m_days:
+        days_part = m_days.group(1).strip()
+        hh = int(m_days.group(2))
+        mm = int(m_days.group(3))
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            raise ValueError(f"Horário inválido no agendamento: '{raw}'.")
+        time_str = f"{hh:02d}:{mm:02d}"
+        if days_part.lower() == "daily":
+            return f"daily {time_str}"
+
+        norm_tokens: list[str] = []
+        for tok in days_part.split(","):
+            piece = tok.strip()
+            if not piece:
+                raise ValueError(f"Dia inválido no agendamento: '{spec}'.")
+            if ".." in piece:
+                parts = piece.split("..")
+                if len(parts) != 2:
+                    raise ValueError(f"Intervalo de dias inválido: '{piece}'.")
+                d1 = WEEKDAY_MAP.get(parts[0].strip().lower())
+                d2 = WEEKDAY_MAP.get(parts[1].strip().lower())
+                if not d1 or not d2:
+                    raise ValueError(f"Dia da semana desconhecido em '{piece}'.")
+                norm_tokens.append(f"{d1}..{d2}")
+            else:
+                d = WEEKDAY_MAP.get(piece.lower())
+                if not d:
+                    raise ValueError(f"Dia da semana desconhecido: '{piece}'.")
+                norm_tokens.append(d)
+        if not norm_tokens:
+            raise ValueError(f"Agendamento inválido: '{spec}'.")
+        return f"{','.join(norm_tokens)} {time_str}"
+
+    raise ValueError(
+        f"Agendamento inválido: '{spec}'. Use off, hourly, daily, weekly, every:<N><m|h|d> ou <Dias> <HH:MM>."
+    )
+
+
+def _valid_bw_rate(tok: str) -> str | None:
+    m = _BW_RATE_RE.fullmatch(tok)
+    if not m:
+        return None
+    try:
+        if float(m.group(1)) <= 0:
+            return None
+    except ValueError:
+        return None
+    return tok
+
+
+def validate_bwlimit_spec(spec: str) -> str:
+    if not isinstance(spec, str):
+        raise ValueError("Limite de banda inválido: esperado texto.")
+    raw = spec.strip()
+    if not raw:
+        return ""
+    if raw.lower() == "off":
+        return "off"
+    if _valid_bw_rate(raw) is not None:
+        return raw
+
+    tokens = raw.split()
+    norm_tokens: list[str] = []
+    for tok in tokens:
+        m = _BW_TIMETABLE_TOK_RE.fullmatch(tok)
+        if not m:
+            raise ValueError(
+                f"Limite de banda inválido: '{spec}'. Use ex.: '5M', 'off' ou '08:00,2M 22:00,off'."
+            )
+        day_raw, hh_s, mm_s, rate_raw = m.group(1), m.group(2), m.group(3), m.group(4)
+        day_prefix = ""
+        if day_raw:
+            mapped = WEEKDAY_MAP.get(day_raw.lower())
+            if not mapped:
+                raise ValueError(f"Dia da semana inválido no timetable de banda: '{day_raw}'.")
+            day_prefix = f"{mapped}-"
+        hh, mm = int(hh_s), int(mm_s)
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            raise ValueError(f"Horário inválido no timetable de banda: '{hh_s}:{mm_s}'.")
+        if rate_raw.lower() == "off":
+            rate_norm = "off"
+        elif _valid_bw_rate(rate_raw) is not None:
+            rate_norm = rate_raw
+        else:
+            raise ValueError(f"Taxa de banda inválida no timetable: '{rate_raw}'.")
+        norm_tokens.append(f"{day_prefix}{hh:02d}:{mm:02d},{rate_norm}")
+
+    if not norm_tokens:
+        raise ValueError(f"Limite de banda inválido: '{spec}'.")
+    return " ".join(norm_tokens)
+
+
+def _parse_strict_int(val: int | str, field_name: str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"{field_name} inválido: esperado número inteiro.")
+    try:
+        return int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} inválido: '{val}'.") from exc
+
+
+def validate_retention_days(val: int | str) -> int:
+    n = _parse_strict_int(val, "retention_days")
+    if not (RETENTION_DAYS_MIN <= n <= RETENTION_DAYS_MAX):
+        raise ValueError(
+            f"retention_days deve estar entre {RETENTION_DAYS_MIN} e {RETENTION_DAYS_MAX}."
+        )
+    return n
+
+
+def validate_retention_max_snapshots(val: int | str) -> int:
+    n = _parse_strict_int(val, "retention_max_snapshots")
+    if not (RETENTION_MAX_SNAPSHOTS_MIN <= n <= RETENTION_MAX_SNAPSHOTS_MAX):
+        raise ValueError(
+            f"retention_max_snapshots deve estar entre {RETENTION_MAX_SNAPSHOTS_MIN} e {RETENTION_MAX_SNAPSHOTS_MAX}."
+        )
+    return n
+
+
+def validate_local_history_limit(val: int | str) -> int:
+    n = _parse_strict_int(val, "local_history_limit")
+    if not (LOCAL_HISTORY_LIMIT_MIN <= n <= LOCAL_HISTORY_LIMIT_MAX):
+        raise ValueError(
+            f"local_history_limit deve estar entre {LOCAL_HISTORY_LIMIT_MIN} e {LOCAL_HISTORY_LIMIT_MAX}."
+        )
+    return n
 
 
 def _xdg_path(env_var: str, fallback: Path) -> Path:
@@ -106,6 +300,8 @@ class BackupEntry:
     name: str
     mode: str = ""
     enabled: bool = True
+    schedule: str = ""
+    excludes: list[str] = field(default_factory=list)
 
     def expanded_source(self) -> Path:
         return Path(self.source).expanduser().resolve()
@@ -132,6 +328,15 @@ class AppConfig:
     drive_pacer_burst: int = 200
     excludes: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDES))
     backups: list[BackupEntry] = field(default_factory=list)
+    bwlimit: str = ""
+    bwlimit_file: str = ""
+    mount_bwlimit: str = ""
+    retention_days: int = 30
+    retention_max_snapshots: int = 10
+    auto_prune: bool = False
+    local_history_limit: int = 100
+    mouse_events: bool = True
+    expand_focused_panel: bool = True
 
     def expanded_mount_point(self) -> Path:
         return Path(self.mount_point).expanduser()
@@ -156,6 +361,15 @@ class AppConfig:
             f"drive_chunk_size = {_toml_escape(self.drive_chunk_size)}",
             f"drive_pacer_min_sleep = {_toml_escape(self.drive_pacer_min_sleep)}",
             f"drive_pacer_burst = {int(self.drive_pacer_burst)}",
+            f"bwlimit = {_toml_escape(self.bwlimit)}",
+            f"bwlimit_file = {_toml_escape(self.bwlimit_file)}",
+            f"mount_bwlimit = {_toml_escape(self.mount_bwlimit)}",
+            f"retention_days = {int(self.retention_days)}",
+            f"retention_max_snapshots = {int(self.retention_max_snapshots)}",
+            f"auto_prune = {_toml_bool(self.auto_prune)}",
+            f"local_history_limit = {int(self.local_history_limit)}",
+            f"mouse_events = {_toml_bool(self.mouse_events)}",
+            f"expand_focused_panel = {_toml_bool(self.expand_focused_panel)}",
             "excludes = [",
         ]
         for pat in self.excludes:
@@ -170,13 +384,23 @@ class AppConfig:
                     f"name = {_toml_escape(entry.name)}",
                     f"mode = {_toml_escape(entry.mode)}",
                     f"enabled = {_toml_bool(entry.enabled)}",
+                    f"schedule = {_toml_escape(entry.schedule)}",
                 ]
             )
+            if entry.excludes:
+                lines.append("excludes = [")
+                for pat in entry.excludes:
+                    lines.append(f"  {_toml_escape(pat)},")
+                lines.append("]")
+            else:
+                lines.append("excludes = []")
         lines.append("")
         return "\n".join(lines)
 
 
 def _clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
+    if isinstance(val, bool):
+        return default
     try:
         num = int(val)
     except (TypeError, ValueError):
@@ -189,16 +413,36 @@ def load_config() -> AppConfig:
     if not path.exists():
         return AppConfig()
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
-    backups = [
-        BackupEntry(
-            source=str(item.get("source", "")),
-            name=str(item.get("name", "")),
-            mode=str(item.get("mode", "")),
-            enabled=bool(item.get("enabled", True)),
+
+    backups: list[BackupEntry] = []
+    for item in raw.get("backups", []):
+        if not isinstance(item, dict) or not item.get("source"):
+            continue
+        raw_entry_sched = str(item.get("schedule", ""))
+        try:
+            entry_sched = validate_schedule_spec(raw_entry_sched, allow_inherit=True)
+        except ValueError:
+            entry_sched = ""
+        raw_entry_ex = item.get("excludes")
+        entry_excludes = (
+            [str(x) for x in raw_entry_ex if str(x)]
+            if isinstance(raw_entry_ex, list)
+            else []
         )
-        for item in raw.get("backups", [])
-        if isinstance(item, dict) and item.get("source")
-    ]
+        entry_mode = str(item.get("mode", ""))
+        if entry_mode and entry_mode not in VALID_BACKUP_MODES:
+            entry_mode = ""
+        backups.append(
+            BackupEntry(
+                source=str(item.get("source", "")),
+                name=str(item.get("name", "")),
+                mode=entry_mode,
+                enabled=bool(item.get("enabled", True)),
+                schedule=entry_sched,
+                excludes=entry_excludes,
+            )
+        )
+
     excludes_raw = raw.get("excludes")
     excludes = (
         [str(x) for x in excludes_raw]
@@ -208,9 +452,19 @@ def load_config() -> AppConfig:
     backup_mode = str(raw.get("backup_mode", "copy"))
     if backup_mode not in VALID_BACKUP_MODES:
         backup_mode = "copy"
-    schedule = str(raw.get("schedule", "off"))
-    if schedule not in VALID_SCHEDULES:
+    try:
+        schedule = validate_schedule_spec(str(raw.get("schedule", "off")), allow_inherit=False)
+    except ValueError:
         schedule = "off"
+
+    try:
+        bwlimit = validate_bwlimit_spec(str(raw.get("bwlimit", "")))
+    except ValueError:
+        bwlimit = ""
+    try:
+        mount_bwlimit = validate_bwlimit_spec(str(raw.get("mount_bwlimit", "")))
+    except ValueError:
+        mount_bwlimit = ""
 
     return AppConfig(
         remote_name=str(raw.get("remote_name", "gdrive")),
@@ -232,6 +486,27 @@ def load_config() -> AppConfig:
         drive_pacer_burst=_clamp_int(raw.get("drive_pacer_burst"), 200, 10, 1000),
         excludes=excludes,
         backups=backups,
+        bwlimit=bwlimit,
+        bwlimit_file=str(raw.get("bwlimit_file", "")).strip(),
+        mount_bwlimit=mount_bwlimit,
+        retention_days=_clamp_int(
+            raw.get("retention_days"), 30, RETENTION_DAYS_MIN, RETENTION_DAYS_MAX
+        ),
+        retention_max_snapshots=_clamp_int(
+            raw.get("retention_max_snapshots"),
+            10,
+            RETENTION_MAX_SNAPSHOTS_MIN,
+            RETENTION_MAX_SNAPSHOTS_MAX,
+        ),
+        auto_prune=bool(raw.get("auto_prune", False)),
+        local_history_limit=_clamp_int(
+            raw.get("local_history_limit"),
+            100,
+            LOCAL_HISTORY_LIMIT_MIN,
+            LOCAL_HISTORY_LIMIT_MAX,
+        ),
+        mouse_events=bool(raw.get("mouse_events", True)),
+        expand_focused_panel=bool(raw.get("expand_focused_panel", True)),
     )
 
 
@@ -249,7 +524,7 @@ class AppState:
     history: list[dict[str, Any]] = field(default_factory=list)
 
 
-def load_state() -> AppState:
+def load_state(history_limit: int | None = None) -> AppState:
     path = state_file()
     if not path.exists():
         return AppState()
@@ -259,16 +534,31 @@ def load_state() -> AppState:
         return AppState()
     if not isinstance(raw, dict):
         return AppState()
+
+    if history_limit is None:
+        try:
+            limit = load_config().local_history_limit
+        except Exception:
+            limit = 100
+    else:
+        limit = _clamp_int(history_limit, 100, LOCAL_HISTORY_LIMIT_MIN, LOCAL_HISTORY_LIMIT_MAX)
+
     return AppState(
         last_backup_at=raw.get("last_backup_at"),
         last_backup_ok=raw.get("last_backup_ok"),
         entries=dict(raw.get("entries", {})) if isinstance(raw.get("entries"), dict) else {},
-        history=list(raw.get("history", []))[:20] if isinstance(raw.get("history"), list) else [],
+        history=list(raw.get("history", []))[:limit] if isinstance(raw.get("history"), list) else [],
     )
 
 
-def save_state(state: AppState) -> Path:
+def save_state(state: AppState, history_limit: int = 100) -> Path:
     path = state_file()
-    state.history = state.history[:20]
+    limit = _clamp_int(
+        100 if history_limit is None else history_limit,
+        100,
+        LOCAL_HISTORY_LIMIT_MIN,
+        LOCAL_HISTORY_LIMIT_MAX,
+    )
+    state.history = state.history[:limit]
     atomic_write_text(path, json.dumps(asdict(state), indent=2, ensure_ascii=False) + "\n")
     return path
